@@ -7,6 +7,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.npc.WanderingTrader;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.trading.Merchant;
@@ -200,47 +201,40 @@ public final class CobbleDollarsShopPayloadHandlers {
             ItemStack costA = offer.getCostA();
             if (costA.isEmpty() || !costA.is(emerald)) return;
 
-            int emeraldCount = costA.getCount() * data.quantity();
+            int quantity = clampToStock(serverPlayer, offer, data.quantity());
+            if (quantity < 1) {
+                sendBalanceUpdate(serverPlayer, data.villagerId());
+                return;
+            }
+
+            int emeraldCount = costA.getCount() * quantity;
             int rate = CobbleDollarsConfigHelper.getEffectiveEmeraldRate();
             long cost = (long) emeraldCount * rate;
 
             long balance = CobbleDollarsIntegration.getBalance(serverPlayer);
             if (balance < cost) return;
 
-            if (!CobbleDollarsIntegration.addBalance(serverPlayer, -cost)) return;
-
+            // Check the second cost item BEFORE taking any money.
             ItemStack costB = offer.getCostB();
-            if (!costB.isEmpty()) {
-                int totalNeeded = costB.getCount() * data.quantity();
-                int have = 0;
-                var inv = serverPlayer.getInventory();
-                for (int slot = 0; slot < inv.getContainerSize(); slot++) {
-                    ItemStack stack = inv.getItem(slot);
-                    if (!stack.isEmpty() && ItemStack.isSameItemSameComponents(stack, costB))
-                        have += stack.getCount();
-                }
-                if (have < totalNeeded) return;
-                int remaining = totalNeeded;
-                for (int slot = 0; slot < inv.getContainerSize() && remaining > 0; slot++) {
-                    ItemStack stack = inv.getItem(slot);
-                    if (stack.isEmpty() || !ItemStack.isSameItemSameComponents(stack, costB)) continue;
-                    int take = Math.min(remaining, stack.getCount());
-                    stack.shrink(take);
-                    remaining -= take;
-                }
-            }
+            var inv = serverPlayer.getInventory();
+            int costBNeeded = costB.isEmpty() ? 0 : costB.getCount() * quantity;
+            if (costBNeeded > 0 && countMatching(inv, costB) < costBNeeded) return;
+
+            if (!CobbleDollarsIntegration.addBalance(serverPlayer, -cost)) return;
+            if (costBNeeded > 0) removeMatching(inv, costB, costBNeeded);
 
             ItemStack result = offer.getResult().copy();
-            result.setCount(result.getCount() * data.quantity());
-            if (!serverPlayer.getInventory().add(result)) {
+            result.setCount(result.getCount() * quantity);
+            if (!inv.add(result)) {
                 serverPlayer.drop(result, false);
             }
 
             Merchant merchant = (Merchant) entity;
-            for (int i = 0; i < data.quantity(); i++) {
+            for (int i = 0; i < quantity; i++) {
                 offer.increaseUses();
                 merchant.notifyTrade(offer);
             }
+            serverPlayer.containerMenu.broadcastChanges();
             sendBalanceUpdate(serverPlayer, data.villagerId());
         });
     }
@@ -266,38 +260,72 @@ public final class CobbleDollarsShopPayloadHandlers {
             ItemStack costA = offer.getCostA();
             if (costA.isEmpty()) return;
 
-            int perTrade = costA.getCount();
-            int totalNeeded = perTrade * data.quantity();
-            int have = 0;
-            var inv = serverPlayer.getInventory();
-            for (int slot = 0; slot < inv.getContainerSize(); slot++) {
-                ItemStack stack = inv.getItem(slot);
-                if (!stack.isEmpty() && ItemStack.isSameItemSameComponents(stack, costA))
-                    have += stack.getCount();
+            int quantity = clampToStock(serverPlayer, offer, data.quantity());
+            if (quantity < 1) {
+                sendBalanceUpdate(serverPlayer, data.villagerId());
+                return;
             }
-            if (have < totalNeeded) return;
 
-            int emeraldCount = offer.getResult().getCount() * data.quantity();
+            int totalNeeded = costA.getCount() * quantity;
+            var inv = serverPlayer.getInventory();
+            if (countMatching(inv, costA) < totalNeeded) return;
+
+            // Take the items first, then pay out.
+            removeMatching(inv, costA, totalNeeded);
+
+            int emeraldCount = offer.getResult().getCount() * quantity;
             int rate = CobbleDollarsConfigHelper.getEffectiveEmeraldRate();
             long toAdd = (long) emeraldCount * rate;
-            if (!CobbleDollarsIntegration.addBalance(serverPlayer, toAdd)) return;
-
-            int remaining = totalNeeded;
-            for (int slot = 0; slot < inv.getContainerSize() && remaining > 0; slot++) {
-                ItemStack stack = inv.getItem(slot);
-                if (stack.isEmpty() || !ItemStack.isSameItemSameComponents(stack, costA)) continue;
-                int take = Math.min(remaining, stack.getCount());
-                stack.shrink(take);
-                remaining -= take;
+            if (!CobbleDollarsIntegration.addBalance(serverPlayer, toAdd)) {
+                // Payment failed: give the items back.
+                ItemStack refund = costA.copy();
+                refund.setCount(totalNeeded);
+                if (!inv.add(refund)) serverPlayer.drop(refund, false);
+                return;
             }
 
             Merchant merchant = (Merchant) entity;
-            for (int i = 0; i < data.quantity(); i++) {
+            for (int i = 0; i < quantity; i++) {
                 offer.increaseUses();
                 merchant.notifyTrade(offer);
             }
+            serverPlayer.containerMenu.broadcastChanges();
             sendBalanceUpdate(serverPlayer, data.villagerId());
         });
+    }
+
+    /**
+     * How many times this offer can still be traded before the villager must restock.
+     * Clamps the requested quantity; returns 0 when the offer is out of stock.
+     */
+    private static int clampToStock(ServerPlayer player, MerchantOffer offer, int requested) {
+        int left = offer.getMaxUses() - offer.getUses();
+        if (offer.isOutOfStock() || left <= 0) {
+            player.displayClientMessage(Component.translatable("merchant.deprecated"), true);
+            return 0;
+        }
+        return Math.min(requested, left);
+    }
+
+    private static int countMatching(net.minecraft.world.entity.player.Inventory inv, ItemStack template) {
+        int have = 0;
+        for (int slot = 0; slot < inv.getContainerSize(); slot++) {
+            ItemStack stack = inv.getItem(slot);
+            if (!stack.isEmpty() && ItemStack.isSameItemSameComponents(stack, template)) have += stack.getCount();
+        }
+        return have;
+    }
+
+    private static void removeMatching(net.minecraft.world.entity.player.Inventory inv, ItemStack template, int amount) {
+        int remaining = amount;
+        for (int slot = 0; slot < inv.getContainerSize() && remaining > 0; slot++) {
+            ItemStack stack = inv.getItem(slot);
+            if (stack.isEmpty() || !ItemStack.isSameItemSameComponents(stack, template)) continue;
+            int take = Math.min(remaining, stack.getCount());
+            stack.shrink(take);
+            remaining -= take;
+        }
+        inv.setChanged();
     }
 
     private static void sendBalanceUpdate(ServerPlayer player, int villagerId) {
